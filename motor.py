@@ -1,0 +1,490 @@
+# -*- coding: utf-8 -*-
+"""
+MOTOR de automatizacion InvimAgil - "Agregar Ingrediente"
+==========================================================
+Este archivo NO se le entrega al cliente. Vive en el servidor de licencias y
+se le envia al lanzador (Automatizacion_INVIMA.pyw) en cada corrida, solo
+despues de validar que la licencia existe, esta activa y que el equipo esta
+dentro del limite de la licencia. El lanzador lo ejecuta EN MEMORIA: nunca
+queda escrito en el disco del cliente.
+
+Consecuencia practica: quien copie el lanzador sin una licencia valida no
+obtiene nada de esto -- ni los IDs de los campos (la "receta") ni la logica
+paso a paso que esta aqui abajo.
+
+Este archivo NO se importa desde main.py: el servidor lo lee como texto y lo
+entrega tal cual (ver el endpoint /motor/agregar-ingrediente). Por eso puede
+usar nombres que aqui no estan definidos (log, CAMPOS, sync_playwright, ...):
+el lanzador se los inyecta al ejecutarlo. La lista completa esta en
+cargar_motor() del lanzador; si aqui se agrega una dependencia nueva, hay que
+agregarla tambien alla.
+
+Nombres inyectados por el lanzador:
+    funciones : log, mostrar_popup, reportar_uso, ruta_captura,
+                chrome_escuchando, abrir_chrome_automatizacion
+    datos     : CAMPOS, CARPETA_CAPTURAS
+    modulos   : time, unicodedata, sync_playwright, os, json
+
+Para actualizar el motor de TODOS los clientes: editar este archivo, subir el
+cambio a GitHub y dejar que Railway redespliegue. No hay que reinstalar nada
+en el equipo de ningun cliente ni recompilar nada.
+"""
+
+# Se sube a mano con cada cambio de logica. El lanzador lo reporta junto con
+# su propia version en el panel de administracion (ej. "2.0.0+motor1.0.0"),
+# para poder saber con que motor corrio cada trabajo.
+VERSION_MOTOR = "1.0.0"
+
+
+# Ritmo "visual" del diligenciamiento. Antes cada campo usaba un delay de
+# tecleo distinto (25/30/40 ms por caracter) sin ninguna razon tecnica -- era
+# simplemente el valor que se probo en su momento. Eso hacia que los campos
+# que NO dependen de una llamada al backend (Tipo, Cantidad, Unidad de medida)
+# se vieran practicamente instantaneos en el video, mientras que Listado de
+# referencia (que si hace una busqueda real contra INVIMA mientras se escribe)
+# se veia lento en comparacion. Unificamos el tecleo a un solo ritmo y le
+# agregamos una pausa visual corta SOLO a los campos instantaneos por
+# naturaleza, para que el flujo completo se vea mas parejo. A Listado de
+# referencia (y a Ingrediente/Función, que tambien dependen de la red) NO se
+# les agrega esta pausa extra: ese tiempo de espera no lo pone el script sino
+# la respuesta de INVIMA, asi que sumarle pausa encima solo los haria MAS
+# lentos, no mas rapidos.
+RETRASO_TIPEO_MS = 45
+PAUSA_VISUAL_MS = 450
+
+# "Interruptor" para el campo Listado de referencia. Si INVIMA cambia el
+# formulario y deja de mostrar este campo (o lo vuelve a mostrar mas
+# adelante), se controla desde aqui -- sin tocar ni borrar la logica que ya
+# existe para manejarlo (existe_campo/seleccionar_simple siguen intactas).
+#   True  = saltar el campo siempre, sin importar que diga el Excel.
+#   False = comportamiento normal (detectar si aparece y diligenciarlo).
+SALTAR_LISTADO_REFERENCIA = True
+
+
+def get_page(playwright):
+    """Se conecta al Chrome real ya abierto (con sesion ya logueada), sin tocar credenciales."""
+    # 127.0.0.1 explicito (no "localhost"): en Windows, "localhost" a veces
+    # resuelve a la direccion IPv6 (::1), donde Chrome no esta escuchando.
+    browser = playwright.chromium.connect_over_cdp("http://127.0.0.1:9222")
+    context = browser.contexts[0]
+    page = context.pages[0] if context.pages else context.new_page()
+    return browser, page
+
+
+def esperar_panel_opciones(page, timeout=3000):
+    """Espera a que aparezca un panel de opciones (overlay) visible en pantalla."""
+    page.wait_for_selector(
+        ".ant-select-dropdown:not(.ant-select-dropdown-hidden), .cdk-overlay-pane",
+        timeout=timeout,
+        state="visible",
+    )
+
+
+def normalizar(texto: str) -> str:
+    """
+    Quita tildes, mayusculas y espacios de sobra para comparar texto.
+    Necesario porque la UI de INVIMA no siempre usa tildes aunque el dato
+    "correcto" si las tenga (ej. el Excel dice 'Unión Europea (UE)' pero en
+    pantalla aparece 'Union Europea (UE)', sin tilde).
+    """
+    texto = " ".join(texto.strip().split()).casefold()
+    texto = unicodedata.normalize("NFKD", texto)
+    return "".join(c for c in texto if not unicodedata.combining(c))
+
+
+def opcion_que_coincide(panel_locator, texto_buscado: str):
+    """
+    Busca, entre las opciones visibles de un panel locator, la que coincide
+    con texto_buscado comparando de forma flexible (normalizar()).
+    Devuelve el locator de esa opcion especifica, o None si no hay match.
+    """
+    objetivo = normalizar(texto_buscado)
+    total = panel_locator.count()
+    for i in range(total):
+        opcion = panel_locator.nth(i)
+        texto_opcion = opcion.inner_text().strip()
+        if normalizar(texto_opcion) == objetivo:
+            return opcion
+    return None
+
+
+def click_opcion(panel_locator, texto_buscado: str, timeout_exacto=2500) -> bool:
+    """
+    Hace clic en la opcion que coincide con texto_buscado, combinando dos
+    estrategias:
+
+    1. PRIMERO el mecanismo nativo de Playwright (get_by_text + click con
+       reintento automatico): es el que nos funciono de forma confiable en
+       la primera prueba, porque Playwright reintenta solo mientras el
+       elemento este listo para el clic (util si el panel todavia se esta
+       terminando de pintar).
+    2. Si eso no aparece en 'timeout_exacto', cae al comparador flexible
+       (ignora tildes/mayusculas) -- necesario porque la UI no siempre
+       escribe el texto exactamente igual al del Excel.
+
+    Esto evita el problema que tuvimos al cambiar a SOLO comparacion manual:
+    esa lee el texto una sola vez sin reintentar, asi que si el panel aun no
+    terminaba de renderizar en ese instante exacto, se quedaba sin hacer clic.
+    """
+    exacto = panel_locator.get_by_text(texto_buscado, exact=True)
+    try:
+        exacto.first.click(timeout=timeout_exacto)
+        return True
+    except Exception:
+        pass
+
+    opcion = opcion_que_coincide(panel_locator, texto_buscado)
+    if opcion is not None:
+        try:
+            opcion.click(timeout=2000)
+            return True
+        except Exception:
+            pass
+    return False
+
+
+def seleccionar_simple(page, input_id: str, texto: str, pausa_final_ms: int = 0):
+    """
+    Para selects de una sola opcion sin ambiguedad (Tipo, Listado de referencia, Unidad de medida).
+    Escribe el texto (si el campo permite busqueda) o simplemente abre y clickea la opcion visible
+    cuyo texto coincide EXACTO -- un clic real de Playwright ya es un evento confiable (CDP),
+    no hace falta el truco de teclado que usamos con la extension de Chrome.
+
+    pausa_final_ms: pausa visual OPCIONAL despues de seleccionar, antes de pasar
+    al siguiente campo. Solo se le pasa un valor a campos que son instantaneos
+    por naturaleza (Tipo, Unidad de medida); Listado de referencia se deja en 0
+    porque ya tarda lo suyo esperando la respuesta de INVIMA.
+    """
+    page.click(f"#{input_id}")
+    try:
+        page.keyboard.type(texto, delay=RETRASO_TIPEO_MS)
+    except Exception:
+        pass  # si no es un input de busqueda, el click ya abrio el panel sin necesitar escribir
+    esperar_panel_opciones(page)
+
+    panel = page.locator(
+        f".ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option-content, "
+        f".cdk-overlay-pane [role='option']"
+    )
+
+    if not click_opcion(panel, texto):
+        log(f"[AVISO] No hubo match para '{texto}' en #{input_id} (ni ignorando tildes/mayusculas). Revisar texto del Excel.")
+        page.keyboard.press("Escape")
+        return False
+
+    if pausa_final_ms:
+        page.wait_for_timeout(pausa_final_ms)
+
+    return True
+
+
+def seleccionar_ingrediente(page, texto_completo: str):
+    """
+    Campo de autocompletado real: hay que escribir el nombre y esperar la llamada
+    al backend que trae sugerencias. Se hace match EXACTO (no 'contains') para no
+    seleccionar por error un ingrediente distinto que solo comparte texto parcial
+    (ej. escribir 'WATER' no debe seleccionar 'WATER BUFFALO HORN EXTRACT').
+    """
+    page.click(f"#{CAMPOS['ingrediente']}")
+    page.keyboard.type(texto_completo, delay=RETRASO_TIPEO_MS)
+
+    # IMPORTANTE: a diferencia de Función/Listado (que SI usan role="option"),
+    # las opciones de Ingrediente NO tienen ese atributo. Cuando acotamos la
+    # busqueda a [role='option'] el script dejaba de ver las opciones reales
+    # (WATER, GLYCERIN...) y en cambio enganchaba otro panel cualquiera de la
+    # pagina que si tenia ese atributo -- por eso la consola mostraba numeros
+    # random ('13764', etc.) en vez de nombres de ingredientes. Volvemos al
+    # enfoque que SI funciono en la primera prueba: buscar el texto literal
+    # dentro del contenedor del panel, sin asumir ningun role especifico.
+    panel = page.locator(".ant-select-dropdown:not(.ant-select-dropdown-hidden), .cdk-overlay-pane")
+
+    # Es una busqueda real contra el backend de INVIMA (no una lista local):
+    # el tiempo de respuesta varia de una corrida a otra. Reintentamos el
+    # clic en un bucle hasta 10s en vez de evaluar una sola vez.
+    limite = time.time() + 10
+    while time.time() < limite:
+        opcion = panel.get_by_text(texto_completo, exact=True)
+        try:
+            opcion.first.click(timeout=500)
+            return True
+        except Exception:
+            pass
+        page.wait_for_timeout(400)
+
+    try:
+        page.screenshot(path=ruta_captura(f"debug_ingrediente_{int(time.time())}.png"))
+    except Exception:
+        pass
+    log(f"[AVISO] Sin match para ingrediente '{texto_completo}' tras 10s de intentos.")
+    page.keyboard.press("Escape")
+    return False
+
+
+def seleccionar_funciones(page, funciones_texto: str) -> bool:
+    """
+    Función es un select MULTIPLE (checkboxes). funciones_texto puede traer
+    varios valores separados por coma, ej: "SOLVENTE, HUMECTANTE".
+    Cada opcion se busca y se clickea sin cerrar el panel entre una y otra.
+    Devuelve True solo si TODOS los valores pedidos se pudieron marcar --
+    antes esto no se revisaba en ningun lado, asi que una Función que
+    fallaba en silencio no impedia que el script le diera click a Guardar.
+    """
+    valores = [v.strip() for v in funciones_texto.split(",") if v.strip()]
+
+    # "Función" depende del Ingrediente ya elegido: sus opciones se cargan
+    # (llamada al backend) justo despues de seleccionar el ingrediente, asi
+    # que puede tardar un instante en habilitarse. Si el atributo disabled
+    # no aplica aqui, el timeout simplemente se ignora y seguimos.
+    try:
+        page.wait_for_selector(f"#{CAMPOS['funcion']}:not([disabled])", timeout=5000)
+    except Exception:
+        pass
+    page.wait_for_timeout(500)  # margen extra por si el campo recien se habilito
+
+    page.click(f"#{CAMPOS['funcion']}")
+
+    # Mismo problema que tuvimos con Ingrediente: sus opciones tampoco usan
+    # role="option", asi que acotar a eso hacia que el script buscara en el
+    # lugar equivocado (encontraba "algo" en otro panel de la pagina, pero
+    # nunca lo que realmente se ve en pantalla). Usamos el contenedor
+    # completo y texto literal, igual que con Ingrediente.
+    panel = page.locator(".ant-select-dropdown:not(.ant-select-dropdown-hidden), .cdk-overlay-pane")
+
+    todas_ok = True
+    for valor in valores:
+        page.keyboard.press("Control+a")  # limpiar busqueda anterior antes de escribir la siguiente
+        page.keyboard.type(valor, delay=RETRASO_TIPEO_MS)
+
+        limite = time.time() + 6
+        clickeado = False
+        while time.time() < limite:
+            opcion = panel.get_by_text(valor, exact=True)
+            try:
+                opcion.first.click(timeout=400)
+                clickeado = True
+                break
+            except Exception:
+                pass
+            page.wait_for_timeout(300)
+
+        if not clickeado:
+            log(f"[AVISO] Función '{valor}' no encontrada tras varios intentos.")
+            todas_ok = False
+            continue
+        # en un select multiple, el panel normalmente sigue abierto tras clickear
+
+    page.keyboard.press("Escape")  # cerrar el panel al terminar de marcar todas las funciones
+    return todas_ok
+
+
+def existe_campo(page, input_id: str, timeout=1500) -> bool:
+    """
+    Revisa si un campo aparece en el formulario, sin quedarse el timeout
+    completo de Playwright (30s) esperando algo que nunca va a aparecer.
+    Usado para 'Listado de referencia': INVIMA NO muestra ese campo para
+    ingredientes que no tienen ningun listado asociado (26 casos conocidos
+    en el catalogo, ej. WATER) -- antes el script se quedaba esperando ese
+    campo indefinidamente (hasta el timeout) y la fila fallaba sin razon.
+    """
+    try:
+        page.wait_for_selector(f"#{input_id}", state="visible", timeout=timeout)
+        return True
+    except Exception:
+        return False
+
+
+def diligenciar_cantidad(page, valor):
+    """
+    Antes se usaba page.fill(), que pone el valor completo de un solo golpe --
+    por eso en el video este campo se veia "instantaneo" comparado con los
+    demas (no hay tecleo que ver). Lo cambiamos a tecleo caracter por caracter
+    al mismo ritmo que el resto de los campos (RETRASO_TIPEO_MS), mas la misma
+    pausa visual final, para que no se sienta tan brusco frente a Tipo/Unidad.
+    """
+    campo = page.locator(f"#{CAMPOS['cantidad']}")
+    campo.click()
+    campo.fill("")  # por si habia quedado un valor de un intento anterior
+    page.keyboard.type(str(valor), delay=RETRASO_TIPEO_MS)
+    page.wait_for_timeout(PAUSA_VISUAL_MS)
+
+
+def ajustar_nanomaterial(page, es_nano: bool):
+    """Solo hace clic si el estado actual del switch difiere del pedido (empieza en 'false'/No)."""
+    switch = page.locator(f"#{CAMPOS['switch_nanomaterial']}")
+    estado_actual = switch.get_attribute("aria-checked") == "true"
+    if estado_actual != es_nano:
+        switch.click()
+
+
+def agregar_ingrediente(page, fila: dict) -> bool:
+    page.click(CAMPOS["boton_anadir"])
+    page.wait_for_selector(f"#{CAMPOS['tipo']}", state="visible", timeout=5000)
+
+    ok_tipo = seleccionar_simple(page, CAMPOS["tipo"], str(fila["tipo"]), pausa_final_ms=PAUSA_VISUAL_MS)
+    ok_ingrediente = seleccionar_ingrediente(page, str(fila["ingrediente"]))
+
+    if not ok_ingrediente:
+        # "Función" depende de que haya un ingrediente seleccionado -- si no
+        # lo hay, el campo sigue deshabilitado y un clic ahi se cuelga
+        # reintentando hasta el timeout (30s) y tumba todo el script.
+        # Mejor cortar esta fila aqui mismo. No cerramos el modal (ni
+        # Cancelar ni Escape) para que quede visible tal cual quedo --
+        # el proceso se va a detener de todas formas (ver run_batch).
+        log(f"[AVISO] Fila incompleta, no se guarda (fallo el ingrediente): {fila}")
+        return False
+
+    ok_funcion = seleccionar_funciones(page, str(fila["funcion"]))
+
+    if SALTAR_LISTADO_REFERENCIA:
+        ok_listado = True
+    else:
+        # "Listado de referencia" no aparece en el formulario para ingredientes
+        # que no tienen ningun listado asociado (ver existe_campo). Si el Excel
+        # no pedia ningun valor para esta fila, es el caso esperado y se salta
+        # sin marcar error. Si el Excel SI traia un valor pero el campo no
+        # aparecio, es una inconsistencia real -- se marca como fallo para que
+        # alguien lo revise (en vez de seguir como si nada).
+        valor_listado = fila.get("listado_referencia")
+        valor_listado = "" if valor_listado is None else str(valor_listado).strip()
+        if existe_campo(page, CAMPOS["listado_referencia"]):
+            ok_listado = seleccionar_simple(page, CAMPOS["listado_referencia"], valor_listado)
+        elif valor_listado and valor_listado.lower() not in ("nan", "none"):
+            log(f"[AVISO] El campo 'Listado de referencia' no aparecio en el formulario, pero el Excel pedia '{valor_listado}'. Revisar manualmente.")
+            ok_listado = False
+        else:
+            ok_listado = True  # ingrediente sin listados de referencia (caso esperado)
+
+    diligenciar_cantidad(page, fila["cantidad"])
+    ok_unidad = seleccionar_simple(page, CAMPOS["unidad_medida"], str(fila["unidad_medida"]), pausa_final_ms=PAUSA_VISUAL_MS)
+
+    ajustar_nanomaterial(page, str(fila.get("nanomaterial", "No")).strip().lower() in ("si", "sí", "true", "1"))
+
+    if not (ok_tipo and ok_funcion and ok_listado and ok_unidad):
+        # Antes esta condicion no incluia ok_funcion ni ok_unidad -- por eso
+        # con "Función" fallida igual se intentaba Guardar.
+        log(f"[AVISO] Fila incompleta, no se guarda: {fila} "
+            f"(tipo={ok_tipo}, funcion={ok_funcion}, listado={ok_listado}, unidad={ok_unidad})")
+        return False
+
+    page.click(CAMPOS["boton_guardar"])
+
+    # Verificacion real de exito: el modal SOLO se cierra si INVIMA acepto el
+    # formulario. Antes se verificaba si el texto del ingrediente aparecia en
+    # algun lado de la pantalla -- pero ese texto sigue ahi mismo, en el
+    # campo que acabamos de escribir, aunque el modal nunca se haya cerrado
+    # por un error de validacion ("Campo requerido"). Por eso el script se
+    # "autoenganaba" y reportaba exito con el modal todavia abierto.
+    try:
+        page.wait_for_selector(CAMPOS["boton_guardar"], state="hidden", timeout=5000)
+        return True
+    except Exception:
+        try:
+            errores = page.locator(".ant-form-item-explain-error, .ant-form-item-explain")
+            mensajes = [errores.nth(i).inner_text().strip() for i in range(errores.count())]
+        except Exception:
+            mensajes = []
+        log(f"[AVISO] El modal no se cerro despues de 'Guardar' -- INVIMA probablemente rechazo el formulario. "
+            f"Mensajes de error visibles: {mensajes}")
+        try:
+            page.screenshot(path=ruta_captura(f"error_ingrediente_{int(time.time())}.png"))
+        except Exception:
+            pass
+        return False
+
+
+def leer_filas_excel(excel_path: str):
+    """
+    Lee el Excel con openpyxl puro (sin pandas). En varios equipos, el 'Control
+    de aplicaciones inteligente' de Windows bloquea los modulos nativos
+    compilados que trae pandas por detras; openpyxl no los necesita.
+    """
+    from openpyxl import load_workbook
+
+    wb = load_workbook(excel_path, data_only=True)
+    ws = wb.active
+
+    filas = list(ws.iter_rows(values_only=True))
+    encabezados = [str(h).strip() for h in filas[0]]
+
+    registros = []
+    for fila in filas[1:]:
+        if all(v is None for v in fila):
+            continue
+        registros.append(dict(zip(encabezados, fila)))
+    return registros
+
+
+def run_batch(excel_path: str):
+    registros = leer_filas_excel(excel_path)
+    resultados = []
+    inicio_batch = time.time()
+    ingrediente_fallido = None  # se llena abajo solo si el proceso se detiene por un error
+
+    if not chrome_escuchando():
+        log("No se encontro el Chrome de automatizacion abierto. Abriendolo ahora...")
+        if not abrir_chrome_automatizacion():
+            log("[ERROR] No se pudo abrir Chrome automaticamente. Verifica que Google Chrome este instalado.")
+            return
+        log("Chrome se abrio en una ventana aparte. Si es la primera vez, inicia sesion en InvimAgil ahi mismo.")
+
+    with sync_playwright() as p:
+        browser, page = get_page(p)
+
+        # No navega solo: usa la pagina que ya este abierta en Chrome.
+        # Asi te aseguras de estar parado en la seccion de Composicion del
+        # producto correcto antes de correr el script (y asi va a funcionar
+        # despues con el cliente: el ya esta ubicado en la pantalla correcta).
+        if "invimagil" not in page.url:
+            log(f"[AVISO] La pestana activa no parece ser InvimAgil (url actual: {page.url}).")
+            log("Ubicate en la seccion de Composicion del producto y vuelve a correr el programa.")
+            browser.close()
+            return
+
+        log(f"Se van a procesar {len(registros)} ingrediente(s)...")
+
+        for i, fila in enumerate(registros):
+            inicio = time.time()
+            log(f"Fila {i + 1}/{len(registros)}: procesando '{fila.get('ingrediente')}'...")
+            try:
+                ok = agregar_ingrediente(page, fila)
+            except Exception as e:
+                log(f"[ERROR] Fila {i} fallo con una excepcion inesperada: {e}")
+                try:
+                    page.screenshot(path=ruta_captura(f"error_excepcion_fila_{i}_{int(time.time())}.png"))
+                except Exception:
+                    pass
+                ok = False
+
+            resultados.append({"fila": i, "ingrediente": fila.get("ingrediente"), "exito": ok, "segundos": round(time.time() - inicio, 1)})
+            log(resultados[-1])
+
+            if not ok:
+                ingrediente_fallido = fila.get("ingrediente")
+                # No seguimos con las demas filas: si una no se pudo
+                # diligenciar/guardar correctamente, es mejor parar aqui y
+                # que alguien revise que paso, en vez de arriesgarse a dejar
+                # pasar errores silenciosos en un tramite ante un ente
+                # regulador. Dejamos el navegador tal cual quedo (no
+                # cerramos el modal ni el browser) para poder inspeccionarlo.
+                log(f"\n[DETENIDO] La fila {i} ('{fila.get('ingrediente')}') no se pudo completar.")
+                log("El proceso se detuvo aqui a proposito -- revisa la ventana de Chrome (puede haber quedado")
+                log("el formulario abierto con un error) y, si se genero, la captura error_*.png en la carpeta:")
+                log(f"  {CARPETA_CAPTURAS}")
+                log("Corrige el Excel o el dato que fallo y vuelve a correr el programa (las filas ya guardadas no se repiten dos veces si las quitas del Excel).")
+                mostrar_popup(
+                    "warning",
+                    "Automatizacion INVIMA",
+                    f"El proceso se detuvo en la fila {i + 1} ('{fila.get('ingrediente')}').\n\n"
+                    "Revisa la ventana de Chrome y el detalle en esta ventana antes de volver a intentarlo.",
+                )
+                break
+
+            time.sleep(1.5 + (i % 2))  # pausa variable
+        else:
+            browser.close()
+
+    exitosos = sum(r["exito"] for r in resultados)
+    log(f"\nResumen: {exitosos}/{len(resultados)} ingredientes agregados")
+    duracion_batch = round(time.time() - inicio_batch, 1)
+    reportar_uso(len(resultados), exitosos, duracion_batch, ingrediente_fallido)
+    mostrar_popup("info", "Automatizacion INVIMA", f"Proceso terminado.\n\nResumen: {exitosos}/{len(resultados)} ingredientes agregados.")

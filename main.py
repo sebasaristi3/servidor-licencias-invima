@@ -36,6 +36,7 @@ cambiarse antes de usar el panel en serio).
 """
 
 import os
+import re
 from typing import Optional
 
 import psycopg2
@@ -201,7 +202,15 @@ def verificar_admin(x_admin_password: str = Header(..., alias="X-Admin-Password"
 @app.get("/")
 def estado():
     """Solo para confirmar que el servidor esta vivo (lo puedes abrir en el navegador)."""
-    return {"status": "ok", "servicio": "Autofill formularios - Servidor de licencias"}
+    try:
+        version_motor = leer_motor()[1]
+    except Exception:
+        version_motor = "NO DISPONIBLE"
+    return {
+        "status": "ok",
+        "servicio": "Autofill formularios - Servidor de licencias",
+        "version_motor": version_motor,
+    }
 
 
 @app.post("/receta/agregar-ingrediente")
@@ -213,6 +222,55 @@ def obtener_receta_ingredientes(
     cliente = validar_cliente(x_api_key)
     registrar_dispositivo(x_api_key, x_device_id, ip_cliente(request), cliente["limite_dispositivos"])
     return {"empresa": cliente["empresa"], "campos": RECETA_AGREGAR_INGREDIENTE}
+
+
+# ------------------------------------------------------------------
+# Entrega del MOTOR de automatizacion
+# ------------------------------------------------------------------
+# motor.py tiene la logica paso a paso del diligenciamiento. NO se importa:
+# se lee como texto y se entrega al lanzador del cliente, que lo ejecuta en
+# memoria (nunca lo escribe en su disco). Por eso motor.py puede referirse a
+# nombres que aqui no existen -- el lanzador se los inyecta.
+#
+# Para actualizar la automatizacion de TODOS los clientes: editar motor.py,
+# hacer push a GitHub y dejar que Railway redespliegue. No hay que tocar el
+# equipo de ningun cliente.
+
+RUTA_MOTOR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "motor.py")
+
+# Se cachea en memoria tras la primera lectura. No hace falta invalidar el
+# cache a mano: cada despliegue de Railway arranca un proceso nuevo.
+_motor_cache = None
+
+
+def leer_motor():
+    """Devuelve (codigo_fuente, version) del motor. Lanza si el archivo falta."""
+    global _motor_cache
+    if _motor_cache is None:
+        with open(RUTA_MOTOR, encoding="utf-8") as f:
+            codigo = f.read()
+        m = re.search(r'^VERSION_MOTOR\s*=\s*"([^"]+)"', codigo, re.MULTILINE)
+        _motor_cache = (codigo, m.group(1) if m else "desconocida")
+    return _motor_cache
+
+
+@app.post("/motor/agregar-ingrediente")
+def obtener_motor_ingredientes(
+    request: Request,
+    x_api_key: str = Header(..., alias="X-API-Key"),
+    x_device_id: str = Header(..., alias="X-Device-Id"),
+):
+    cliente = validar_cliente(x_api_key)
+    registrar_dispositivo(x_api_key, x_device_id, ip_cliente(request), cliente["limite_dispositivos"])
+    try:
+        codigo, version = leer_motor()
+    except FileNotFoundError:
+        # Si esto pasa, el despliegue quedo incompleto (falta motor.py en el repo).
+        raise HTTPException(
+            status_code=500,
+            detail="El servidor no tiene el motor de automatización disponible. Contacta a soporte.",
+        )
+    return {"empresa": cliente["empresa"], "version_motor": version, "codigo": codigo}
 
 
 class RegistroUso(BaseModel):
