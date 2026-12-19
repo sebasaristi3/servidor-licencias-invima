@@ -33,7 +33,7 @@ en el equipo de ningun cliente ni recompilar nada.
 # Se sube a mano con cada cambio de logica. El lanzador lo reporta junto con
 # su propia version en el panel de administracion (ej. "2.0.0+motor1.0.0"),
 # para poder saber con que motor corrio cada trabajo.
-VERSION_MOTOR = "1.0.0"
+VERSION_MOTOR = "1.1.0"
 
 
 # Ritmo "visual" del diligenciamiento. Antes cada campo usaba un delay de
@@ -78,6 +78,35 @@ def esperar_panel_opciones(page, timeout=3000):
         timeout=timeout,
         state="visible",
     )
+
+
+def abrir_desplegable(page, input_id: str, intentos: int = 4) -> bool:
+    """
+    Hace clic en un campo de tipo select y CONFIRMA que su panel de opciones
+    realmente se abrio. Reintenta si no.
+
+    Por que existe (2026-12-19): el script hacia clic y se ponia a teclear de
+    una, sin comprobar nada. Cuando el clic se perdia -- tipicamente porque el
+    panel del campo anterior (Tipo) todavia se estaba cerrando encima y se
+    comia el evento -- el texto SI entraba al input, pero la lista nunca se
+    abria, asi que no habia busqueda ni opciones que clickear. En pantalla se
+    veia el nombre escrito en el campo y ningun desplegable, y el script
+    terminaba reportando "sin match" tras 10s. A mano no pasaba porque una
+    persona se demora varios segundos entre un campo y otro.
+    """
+    for _ in range(intentos):
+        try:
+            page.click(f"#{input_id}")
+        except Exception:
+            pass
+        try:
+            esperar_panel_opciones(page, timeout=2000)
+            return True
+        except Exception:
+            # No se presiona Escape aqui a proposito: solo se le da tiempo a
+            # que termine de cerrarse lo que haya quedado encima.
+            page.wait_for_timeout(500)
+    return False
 
 
 def normalizar(texto: str) -> str:
@@ -185,7 +214,21 @@ def seleccionar_ingrediente(page, texto_completo: str):
     seleccionar por error un ingrediente distinto que solo comparte texto parcial
     (ej. escribir 'WATER' no debe seleccionar 'WATER BUFFALO HORN EXTRACT').
     """
-    page.click(f"#{CAMPOS['ingrediente']}")
+    # El catalogo de Ingrediente depende del Tipo recien elegido, asi que el
+    # campo puede tardar un instante en quedar utilizable.
+    try:
+        page.wait_for_selector(f"#{CAMPOS['ingrediente']}:not([disabled])", timeout=5000)
+    except Exception:
+        pass
+
+    if not abrir_desplegable(page, CAMPOS["ingrediente"]):
+        log("[AVISO] El desplegable de Ingrediente no se abrio despues de varios intentos.")
+        try:
+            page.screenshot(path=ruta_captura(f"debug_ingrediente_sin_panel_{int(time.time())}.png"))
+        except Exception:
+            pass
+        return False
+
     page.keyboard.type(texto_completo, delay=RETRASO_TIPEO_MS)
 
     # IMPORTANTE: a diferencia de Función/Listado (que SI usan role="option"),
@@ -209,6 +252,13 @@ def seleccionar_ingrediente(page, texto_completo: str):
             return True
         except Exception:
             pass
+        # Si el panel se cerro solo mientras esperabamos la respuesta de
+        # INVIMA, reabrirlo sin volver a teclear (el texto sigue en el campo).
+        if panel.count() == 0:
+            try:
+                page.click(f"#{CAMPOS['ingrediente']}")
+            except Exception:
+                pass
         page.wait_for_timeout(400)
 
     try:
@@ -241,7 +291,9 @@ def seleccionar_funciones(page, funciones_texto: str) -> bool:
         pass
     page.wait_for_timeout(500)  # margen extra por si el campo recien se habilito
 
-    page.click(f"#{CAMPOS['funcion']}")
+    if not abrir_desplegable(page, CAMPOS["funcion"]):
+        log("[AVISO] El desplegable de Función no se abrio despues de varios intentos.")
+        return False
 
     # Mismo problema que tuvimos con Ingrediente: sus opciones tampoco usan
     # role="option", asi que acotar a eso hacia que el script buscara en el
