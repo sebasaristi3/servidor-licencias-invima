@@ -33,7 +33,7 @@ en el equipo de ningun cliente ni recompilar nada.
 # Se sube a mano con cada cambio de logica. El lanzador lo reporta junto con
 # su propia version en el panel de administracion (ej. "2.0.0+motor1.0.0"),
 # para poder saber con que motor corrio cada trabajo.
-VERSION_MOTOR = "1.6.0"
+VERSION_MOTOR = "1.7.0"
 
 
 # Ritmo "visual" del diligenciamiento. Antes cada campo usaba un delay de
@@ -393,63 +393,75 @@ NOMBRES_BOTON_GUARDAR = ("Guardar", "Aceptar", "Agregar", "Añadir", "Confirmar"
 
 def modal_del_campo(page, input_id: str):
     """
-    El modal MAS INTERNO que contiene un campo dado.
+    Encuentra el contenedor del modal que tiene DENTRO el campo indicado.
 
-    Se ancla en el campo y sube por el DOM hasta el primer contenedor que sea
-    un modal. El [1] de XPath en un eje 'ancestor' devuelve el ancestro mas
-    cercano, no el mas lejano: por eso funciona aunque haya modales anidados
-    (un "Agregar Ingrediente" abierto encima de un "Editar formula marco").
+    Devuelve (locator, como_se_encontro) o (None, motivo). Se prueban varias
+    formas porque INVIMA no usa siempre el mismo tipo de contenedor, y se
+    informa cual funciono para poder depurarlo desde el log del cliente.
 
-    No se usa .filter(has=...) a proposito: con modales anidados ESE enfoque
-    encuentra los dos (ambos "contienen" el campo) y queda ambiguo.
+    Cuando varios contenedores contienen el campo (modales anidados: un
+    "Agregar Ingrediente" abierto encima de un "Editar formula marco"), se
+    toma el ULTIMO del DOM, que es el que se abrio de ultimo y por lo tanto
+    el que esta encima.
     """
-    return page.locator(f"#{input_id}").locator(
-        "xpath=ancestor::*[contains(@class,'ant-modal')"
-        " or contains(@class,'cdk-dialog')"
-        " or contains(@class,'ant-drawer')"
-        " or @role='dialog'][1]"
-    )
+    campo = page.locator(f"#{input_id}")
+    for sel in (".ant-modal-wrap", ".ant-modal", ".cdk-dialog-container",
+                "[role='dialog']", ".ant-drawer-content"):
+        try:
+            cand = page.locator(sel).filter(has=campo)
+            n = cand.count()
+            if n > 0:
+                return cand.last, f"{sel} ({n} coincidencia(s), se usa la ultima)"
+        except Exception:
+            continue
+    # Ultimo recurso: subir por el DOM desde el campo.
+    try:
+        anc = campo.locator(
+            "xpath=ancestor::*[contains(@class,'ant-modal') or @role='dialog'][1]"
+        )
+        if anc.count() > 0:
+            return anc.last, "eje ancestor"
+    except Exception:
+        pass
+    return None, "ningun contenedor de modal contiene el campo"
 
 
 def boton_guardar_del_modal(page):
     """
     El boton que confirma el modal "Agregar Ingrediente", sea cual sea la
-    pantalla de INVIMA desde la que se abrio.
+    pantalla de INVIMA desde la que se abrio. Devuelve None si no logra
+    identificarlo con certeza.
 
-    Por que existe (2026-12-19): la pantalla puede tener VARIOS botones
-    "Guardar" -- el del modal y el del formulario de atras. El selector
-    generico button:has-text('Guardar') resolvia a 2 elementos y Playwright
-    tomaba el primero, que es el de atras; como el modal esta encima,
-    interceptaba el clic y la llamada moria a los 30s con "subtree intercepts
-    pointer events".
-
-    La estrategia no depende de la posicion ni del texto de la pantalla, sino
-    del contenido: se busca el modal que tiene DENTRO el campo Ingrediente, y
-    dentro de ese modal se busca el boton. Asi sirve igual en cualquier
-    pantalla de INVIMA que abra este mismo modal.
+    NO hay respaldo de "usar cualquier Guardar de la pagina". Se intento en
+    la version 1.4.0 y salio caro: el respaldo hizo clic en el Guardar del
+    formulario de atras y INVIMA guardo el modulo entero de forma parcial
+    ("Senor usuario, el modulo se encuentra guardado parcialmente"), que no
+    era en absoluto lo que se pretendia. En un tramite ante un ente regulador
+    es preferible fallar y detenerse que hacer clic en un boton que no
+    estamos seguros de haber identificado.
     """
-    modal = modal_del_campo(page, CAMPOS["ingrediente"])
+    modal, como = modal_del_campo(page, CAMPOS["ingrediente"])
+    if modal is None:
+        log(f"[AVISO] No se pudo identificar el modal del ingrediente: {como}.")
+        return None
+    for nombre in NOMBRES_BOTON_GUARDAR:
+        try:
+            boton = modal.get_by_role("button", name=nombre)
+            n = boton.count()
+            if n > 0:
+                return boton.last
+        except Exception:
+            continue
     try:
-        if modal.count() > 0:
-            caja = modal.first
-            for nombre in NOMBRES_BOTON_GUARDAR:
-                boton = caja.get_by_role("button", name=nombre)
-                if boton.count() == 1:
-                    return boton
-                if boton.count() > 1:
-                    # Varios con el mismo nombre dentro del modal: el de
-                    # accion suele ser el ultimo de la botonera.
-                    return boton.last
-            primario = caja.locator("button.ant-btn-primary")
-            if primario.count() > 0:
-                log("[AVISO] El modal no tiene un boton con nombre conocido; "
-                    "se usa su boton primario. Revisar si INVIMA cambio el rotulo.")
-                return primario.last
-    except Exception as e:
-        log(f"[AVISO] No se pudo acotar el modal del ingrediente ({e}).")
-
-    log("[AVISO] Usando el ultimo boton 'Guardar' de la pagina como respaldo.")
-    return page.locator(CAMPOS["boton_guardar"]).last
+        primario = modal.locator("button.ant-btn-primary")
+        if primario.count() > 0:
+            log("[AVISO] El modal no tiene un boton con nombre conocido; se usa su boton "
+                f"primario. Modal localizado por: {como}.")
+            return primario.last
+    except Exception:
+        pass
+    log(f"[AVISO] Se encontro el modal ({como}) pero no un boton para confirmarlo.")
+    return None
 
 
 def click_anadir_ingrediente(page):
@@ -522,19 +534,24 @@ def avisos_de_plataforma(page) -> list:
     -- no pegados a un campo. Aqui es donde aparece el rechazo por regla de
     negocio, como el de ingrediente repetido.
     """
+    # Solo notificaciones y "toasts" REALES. Se probo incluir .ant-alert y
+    # [role='alert'] y fue un error: esta pantalla de INVIMA usa esos mismos
+    # contenedores para sus paneles de ayuda (los textos largos sobre la
+    # Decision 833), asi que el log se llenaba de parrafos normativos y el
+    # mensaje util quedaba enterrado.
     selectores = (
         ".ant-notification-notice-message, .ant-notification-notice-description",
         ".ant-message-notice-content",
-        ".ant-alert-message, .ant-alert-description",
-        "[role='alert']",
     )
     salida = []
     for sel in selectores:
         try:
             loc = page.locator(sel)
             for i in range(loc.count()):
-                txt = loc.nth(i).inner_text().strip()
-                if txt and txt not in salida:
+                txt = " ".join(loc.nth(i).inner_text().split())
+                # Un aviso real es corto. Un parrafo largo es contenido de la
+                # pagina que se colo, no un mensaje dirigido al usuario.
+                if txt and len(txt) <= 300 and txt not in salida:
                     salida.append(txt)
         except Exception:
             pass
@@ -564,11 +581,11 @@ def cerrar_modal(page) -> bool:
     Cierra el modal abierto sin guardar, para poder seguir con la fila
     siguiente. Devuelve True si quedo cerrado.
     """
-    modal = modal_del_campo(page, CAMPOS["ingrediente"])
+    modal, _ = modal_del_campo(page, CAMPOS["ingrediente"])
     try:
-        if modal.count() > 0:
+        if modal is not None:
             for nombre in ("Cancelar", "Cerrar"):
-                boton = modal.first.get_by_role("button", name=nombre)
+                boton = modal.get_by_role("button", name=nombre)
                 if boton.count() > 0:
                     boton.last.click(timeout=4000)
                     break
@@ -645,7 +662,12 @@ def agregar_ingrediente(page, fila: dict):
             f"(tipo={ok_tipo}, funcion={ok_funcion}, listado={ok_listado}, unidad={ok_unidad})")
         return "error", "no se pudieron diligenciar todos los campos"
 
-    boton_guardar_del_modal(page).click(timeout=10000)
+    boton = boton_guardar_del_modal(page)
+    if boton is None:
+        log("[AVISO] No se hace clic en nada: no se pudo identificar con certeza el boton "
+            "del modal. Se prefiere detenerse antes que tocar otro boton de la pagina.")
+        return "error", "no se pudo identificar el boton que confirma el modal"
+    boton.click(timeout=10000)
 
     # Verificacion real de exito: el modal SOLO se cierra si INVIMA acepto el
     # formulario. Antes se verificaba si el texto del ingrediente aparecia en
