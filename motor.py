@@ -33,7 +33,7 @@ en el equipo de ningun cliente ni recompilar nada.
 # Se sube a mano con cada cambio de logica. El lanzador lo reporta junto con
 # su propia version en el panel de administracion (ej. "2.0.0+motor1.0.0"),
 # para poder saber con que motor corrio cada trabajo.
-VERSION_MOTOR = "1.4.0"
+VERSION_MOTOR = "1.5.0"
 
 
 # Ritmo "visual" del diligenciamiento. Antes cada campo usaba un delay de
@@ -478,7 +478,108 @@ def modal_sigue_abierto(page) -> bool:
         return False
 
 
-def agregar_ingrediente(page, fila: dict) -> bool:
+# Textos de INVIMA que significan "este dato no se puede agregar, pero el
+# problema es del DATO, no de la automatizacion". Solo con estos se omite la
+# fila y se sigue con la siguiente; con cualquier otro mensaje el proceso se
+# detiene, como siempre. Se comparan sin tildes ni mayusculas (normalizar).
+MOTIVOS_PARA_OMITIR = (
+    "repetid",
+    "duplicad",
+    "ya existe",
+    "ya se encuentra",
+    "ya fue agregad",
+    "ya esta agregad",
+    "ya fue registrad",
+)
+
+
+def mensajes_de_error(page) -> list:
+    """
+    Todo lo que INVIMA este mostrando como error en este momento.
+
+    Se miran varios sitios porque la plataforma no siempre usa el mismo:
+    errores debajo de un campo, "toast" flotante, notificacion de esquina y
+    alertas dentro del modal.
+    """
+    selectores = (
+        ".ant-form-item-explain-error, .ant-form-item-explain",
+        ".ant-message-notice-content",
+        ".ant-notification-notice-message, .ant-notification-notice-description",
+        ".ant-alert-message, .ant-alert-description",
+    )
+    vistos = []
+    for sel in selectores:
+        try:
+            loc = page.locator(sel)
+            for i in range(loc.count()):
+                txt = loc.nth(i).inner_text().strip()
+                if txt and txt not in vistos:
+                    vistos.append(txt)
+        except Exception:
+            pass
+    return vistos
+
+
+def motivo_para_omitir(mensajes: list):
+    """
+    Devuelve el motivo si la fila se puede omitir con seguridad; si no, None
+    (y entonces el proceso se detiene).
+
+    Se exige que TODOS los mensajes visibles sean rechazos conocidos del dato.
+    Basta con que aparezca uno que no reconocemos para detener el proceso:
+    tratandose de un tramite ante un ente regulador, es preferible parar de
+    mas que dejar pasar en silencio un error real que venia acompanado de un
+    "ingrediente repetido".
+    """
+    if not mensajes:
+        return None
+    reconocidos = []
+    for m in mensajes:
+        plano = normalizar(m)
+        if any(patron in plano for patron in MOTIVOS_PARA_OMITIR):
+            reconocidos.append(m)
+        else:
+            return None  # algo que no entendemos: mejor detenerse
+    return "; ".join(reconocidos)
+
+
+def cerrar_modal(page) -> bool:
+    """
+    Cierra el modal abierto sin guardar, para poder seguir con la fila
+    siguiente. Devuelve True si quedo cerrado.
+    """
+    modal = modal_del_campo(page, CAMPOS["ingrediente"])
+    try:
+        if modal.count() > 0:
+            for nombre in ("Cancelar", "Cerrar"):
+                boton = modal.first.get_by_role("button", name=nombre)
+                if boton.count() > 0:
+                    boton.last.click(timeout=4000)
+                    break
+            else:
+                page.keyboard.press("Escape")
+        else:
+            page.keyboard.press("Escape")
+    except Exception:
+        try:
+            page.keyboard.press("Escape")
+        except Exception:
+            pass
+    try:
+        page.wait_for_selector(f"#{CAMPOS['ingrediente']}", state="hidden", timeout=5000)
+        return True
+    except Exception:
+        return False
+
+
+def agregar_ingrediente(page, fila: dict):
+    """
+    Devuelve (estado, detalle):
+      "ok"      -> INVIMA acepto y guardo la fila.
+      "omitida" -> INVIMA la rechazo por un motivo conocido del dato (ej.
+                   ingrediente repetido). Se cierra el modal y se sigue.
+      "error"   -> cualquier otra cosa. El proceso se detiene.
+    """
     click_anadir_ingrediente(page)
     page.wait_for_selector(f"#{CAMPOS['tipo']}", state="visible", timeout=5000)
 
@@ -493,7 +594,7 @@ def agregar_ingrediente(page, fila: dict) -> bool:
         # Cancelar ni Escape) para que quede visible tal cual quedo --
         # el proceso se va a detener de todas formas (ver run_batch).
         log(f"[AVISO] Fila incompleta, no se guarda (fallo el ingrediente): {fila}")
-        return False
+        return "error", "no se pudo seleccionar el ingrediente"
 
     ok_funcion = seleccionar_funciones(page, str(fila["funcion"]))
 
@@ -526,7 +627,7 @@ def agregar_ingrediente(page, fila: dict) -> bool:
         # con "Función" fallida igual se intentaba Guardar.
         log(f"[AVISO] Fila incompleta, no se guarda: {fila} "
             f"(tipo={ok_tipo}, funcion={ok_funcion}, listado={ok_listado}, unidad={ok_unidad})")
-        return False
+        return "error", "no se pudieron diligenciar todos los campos"
 
     boton_guardar_del_modal(page).click(timeout=10000)
 
@@ -542,20 +643,33 @@ def agregar_ingrediente(page, fila: dict) -> bool:
     # bien. El campo Ingrediente, en cambio, solo existe dentro del modal.
     try:
         page.wait_for_selector(f"#{CAMPOS['ingrediente']}", state="hidden", timeout=8000)
-        return True
+        return "ok", ""
     except Exception:
-        try:
-            errores = page.locator(".ant-form-item-explain-error, .ant-form-item-explain")
-            mensajes = [errores.nth(i).inner_text().strip() for i in range(errores.count())]
-        except Exception:
-            mensajes = []
-        log(f"[AVISO] El modal no se cerro despues de 'Guardar' -- INVIMA probablemente rechazo el formulario. "
-            f"Mensajes de error visibles: {mensajes}")
-        try:
-            page.screenshot(path=ruta_captura(f"error_ingrediente_{int(time.time())}.png"))
-        except Exception:
-            pass
-        return False
+        pass
+
+    # El modal sigue abierto: INVIMA rechazo el formulario. Que tan grave es
+    # depende de lo que diga.
+    mensajes = mensajes_de_error(page)
+    try:
+        page.screenshot(path=ruta_captura(f"error_ingrediente_{int(time.time())}.png"))
+    except Exception:
+        pass
+
+    motivo = motivo_para_omitir(mensajes)
+    if motivo:
+        # Rechazo conocido del dato (ej. ingrediente repetido): no es un fallo
+        # de la automatizacion y no tiene sentido detener todo el lote por el.
+        # Se cierra el modal y se sigue con la fila siguiente; al final se
+        # listan todas las omitidas.
+        log(f"[OMITIDA] INVIMA rechazo este ingrediente: {motivo}")
+        if not cerrar_modal(page):
+            log("[AVISO] No se pudo cerrar el modal para continuar con la fila siguiente.")
+            return "error", f"rechazado ({motivo}) y el modal no se pudo cerrar"
+        return "omitida", motivo
+
+    log(f"[AVISO] El modal no se cerro despues de 'Guardar' -- INVIMA rechazo el formulario. "
+        f"Mensajes visibles: {mensajes}")
+    return "error", "; ".join(mensajes) if mensajes else "el modal no se cerro y no hubo mensaje visible"
 
 
 def leer_filas_excel(excel_path: str):
@@ -583,6 +697,7 @@ def leer_filas_excel(excel_path: str):
 def run_batch(excel_path: str):
     registros = leer_filas_excel(excel_path)
     resultados = []
+    omitidas = []  # filas que INVIMA rechazo por un motivo conocido del dato
     inicio_batch = time.time()
     ingrediente_fallido = None  # se llena abajo solo si el proceso se detiene por un error
 
@@ -612,19 +727,32 @@ def run_batch(excel_path: str):
             inicio = time.time()
             log(f"Fila {i + 1}/{len(registros)}: procesando '{fila.get('ingrediente')}'...")
             try:
-                ok = agregar_ingrediente(page, fila)
+                estado, detalle = agregar_ingrediente(page, fila)
             except Exception as e:
                 log(f"[ERROR] Fila {i} fallo con una excepcion inesperada: {e}")
                 try:
                     page.screenshot(path=ruta_captura(f"error_excepcion_fila_{i}_{int(time.time())}.png"))
                 except Exception:
                     pass
-                ok = False
+                estado, detalle = "error", f"excepcion inesperada: {e}"
 
-            resultados.append({"fila": i, "ingrediente": fila.get("ingrediente"), "exito": ok, "segundos": round(time.time() - inicio, 1)})
+            resultados.append({
+                "fila": i,
+                "ingrediente": fila.get("ingrediente"),
+                "estado": estado,
+                "detalle": detalle,
+                "segundos": round(time.time() - inicio, 1),
+            })
             log(resultados[-1])
 
-            if not ok:
+            if estado == "omitida":
+                # Rechazo conocido del dato: se registra y se sigue con la
+                # fila siguiente, sin tumbar el resto del lote.
+                omitidas.append((fila.get("ingrediente"), detalle))
+                time.sleep(1.0)
+                continue
+
+            if estado != "ok":
                 ingrediente_fallido = fila.get("ingrediente")
                 # No seguimos con las demas filas: si una no se pudo
                 # diligenciar/guardar correctamente, es mejor parar aqui y
@@ -649,8 +777,22 @@ def run_batch(excel_path: str):
         else:
             browser.close()
 
-    exitosos = sum(r["exito"] for r in resultados)
-    log(f"\nResumen: {exitosos}/{len(resultados)} ingredientes agregados")
+    exitosos = sum(1 for r in resultados if r["estado"] == "ok")
+    log(f"\nResumen: {exitosos} de {len(registros)} ingredientes agregados")
+
+    if omitidas:
+        log(f"\n{len(omitidas)} ingrediente(s) NO se cargaron porque INVIMA los rechazo:")
+        for nombre, motivo in omitidas:
+            log(f"  - {nombre}: {motivo}")
+        log("Estos no quedaron en el formulario. Revisalos y, si hace falta, cargalos aparte.")
+
     duracion_batch = round(time.time() - inicio_batch, 1)
     reportar_uso(len(resultados), exitosos, duracion_batch, ingrediente_fallido)
-    mostrar_popup("info", "Automatizacion INVIMA", f"Proceso terminado.\n\nResumen: {exitosos}/{len(resultados)} ingredientes agregados.")
+
+    resumen = f"Proceso terminado.\n\nAgregados: {exitosos} de {len(registros)}."
+    if omitidas:
+        detalle = "\n".join(f"  - {n}: {m}" for n, m in omitidas[:15])
+        if len(omitidas) > 15:
+            detalle += f"\n  ... y {len(omitidas) - 15} mas (ver la lista completa en la ventana)."
+        resumen += (f"\n\n{len(omitidas)} NO se cargaron porque INVIMA los rechazo:\n{detalle}")
+    mostrar_popup("warning" if omitidas else "info", "Automatizacion INVIMA", resumen)
