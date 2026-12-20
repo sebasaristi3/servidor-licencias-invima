@@ -33,7 +33,7 @@ en el equipo de ningun cliente ni recompilar nada.
 # Se sube a mano con cada cambio de logica. El lanzador lo reporta junto con
 # su propia version en el panel de administracion (ej. "2.0.0+motor1.0.0"),
 # para poder saber con que motor corrio cada trabajo.
-VERSION_MOTOR = "1.1.0"
+VERSION_MOTOR = "1.2.0"
 
 
 # Ritmo "visual" del diligenciamiento. Antes cada campo usaba un delay de
@@ -209,63 +209,80 @@ def seleccionar_simple(page, input_id: str, texto: str, pausa_final_ms: int = 0)
 
 def seleccionar_ingrediente(page, texto_completo: str):
     """
-    Campo de autocompletado real: hay que escribir el nombre y esperar la llamada
-    al backend que trae sugerencias. Se hace match EXACTO (no 'contains') para no
-    seleccionar por error un ingrediente distinto que solo comparte texto parcial
-    (ej. escribir 'WATER' no debe seleccionar 'WATER BUFFALO HORN EXTRACT').
+    Campo de autocompletado real ("Busque un ingrediente por nombre"): hay que
+    ESCRIBIR y esperar la llamada al backend que trae las sugerencias. Se hace
+    match EXACTO (no 'contains') para no seleccionar por error un ingrediente
+    distinto que solo comparte texto parcial (ej. escribir 'WATER' no debe
+    seleccionar 'WATER BUFFALO HORN EXTRACT').
+
+    OJO con el orden (error cometido en el motor 1.1.0): aqui NO se puede
+    esperar a que el panel aparezca antes de teclear, porque este campo no
+    despliega ninguna lista hasta que hay texto y el backend responde. Es lo
+    contrario de Función, que si abre su lista con solo hacer clic.
+
+    Se reintenta el ciclo completo (clic -> escribir -> esperar opciones)
+    varias veces: si el primer intento no produce lista -- tipicamente porque
+    el clic se perdio con el panel del campo anterior cerrandose encima -- el
+    segundo suele funcionar, en vez de dar la fila por perdida.
     """
-    # El catalogo de Ingrediente depende del Tipo recien elegido, asi que el
-    # campo puede tardar un instante en quedar utilizable.
+    panel = page.locator(".ant-select-dropdown:not(.ant-select-dropdown-hidden), .cdk-overlay-pane")
+
+    # El catalogo depende del Tipo recien elegido, asi que el campo puede
+    # tardar un instante en quedar utilizable.
     try:
         page.wait_for_selector(f"#{CAMPOS['ingrediente']}:not([disabled])", timeout=5000)
     except Exception:
         pass
 
-    if not abrir_desplegable(page, CAMPOS["ingrediente"]):
-        log("[AVISO] El desplegable de Ingrediente no se abrio despues de varios intentos.")
+    for intento in range(1, 4):
         try:
-            page.screenshot(path=ruta_captura(f"debug_ingrediente_sin_panel_{int(time.time())}.png"))
+            page.click(f"#{CAMPOS['ingrediente']}")
         except Exception:
             pass
-        return False
+        page.wait_for_timeout(300)
 
-    page.keyboard.type(texto_completo, delay=RETRASO_TIPEO_MS)
-
-    # IMPORTANTE: a diferencia de Función/Listado (que SI usan role="option"),
-    # las opciones de Ingrediente NO tienen ese atributo. Cuando acotamos la
-    # busqueda a [role='option'] el script dejaba de ver las opciones reales
-    # (WATER, GLYCERIN...) y en cambio enganchaba otro panel cualquiera de la
-    # pagina que si tenia ese atributo -- por eso la consola mostraba numeros
-    # random ('13764', etc.) en vez de nombres de ingredientes. Volvemos al
-    # enfoque que SI funciono en la primera prueba: buscar el texto literal
-    # dentro del contenedor del panel, sin asumir ningun role especifico.
-    panel = page.locator(".ant-select-dropdown:not(.ant-select-dropdown-hidden), .cdk-overlay-pane")
-
-    # Es una busqueda real contra el backend de INVIMA (no una lista local):
-    # el tiempo de respuesta varia de una corrida a otra. Reintentamos el
-    # clic en un bucle hasta 10s en vez de evaluar una sola vez.
-    limite = time.time() + 10
-    while time.time() < limite:
-        opcion = panel.get_by_text(texto_completo, exact=True)
+        # Limpiar lo que haya quedado de un intento anterior antes de escribir.
         try:
-            opcion.first.click(timeout=500)
-            return True
+            page.keyboard.press("Control+a")
         except Exception:
             pass
-        # Si el panel se cerro solo mientras esperabamos la respuesta de
-        # INVIMA, reabrirlo sin volver a teclear (el texto sigue en el campo).
-        if panel.count() == 0:
+        page.keyboard.type(texto_completo, delay=RETRASO_TIPEO_MS)
+
+        # Es una busqueda real contra el backend de INVIMA (no una lista
+        # local): el tiempo de respuesta varia de una corrida a otra.
+        limite = time.time() + 8
+        while time.time() < limite:
             try:
-                page.click(f"#{CAMPOS['ingrediente']}")
+                panel.get_by_text(texto_completo, exact=True).first.click(timeout=500)
+                return True
             except Exception:
                 pass
-        page.wait_for_timeout(400)
+            page.wait_for_timeout(400)
 
+        if intento < 3:
+            log(f"[AVISO] Ingrediente '{texto_completo}': sin opciones en el intento {intento}. Reintentando...")
+
+    # --- Si llegamos aqui, dejar constancia de QUE habia en pantalla ---
+    try:
+        valor = page.locator(f"#{CAMPOS['ingrediente']}").input_value()
+    except Exception as e:
+        valor = f"(no se pudo leer: {e})"
+    try:
+        n_paneles = panel.count()
+        textos = " / ".join(t.strip().replace("\n", " ")[:80] for t in panel.all_inner_texts())[:240] if n_paneles else ""
+    except Exception as e:
+        n_paneles, textos = -1, f"(error: {e})"
+    log(f"[AVISO] Sin match para ingrediente '{texto_completo}' tras 3 intentos.")
+    log(f"        Texto que quedo en el campo: {valor!r}")
+    log(f"        Paneles de opciones visibles: {n_paneles}. Contenido: {textos!r}")
+    if n_paneles == 0:
+        log("        -> La lista nunca se abrio: INVIMA no devolvio sugerencias para ese texto.")
+    else:
+        log("        -> Habia lista, pero ninguna opcion coincide EXACTAMENTE con ese texto.")
     try:
         page.screenshot(path=ruta_captura(f"debug_ingrediente_{int(time.time())}.png"))
     except Exception:
         pass
-    log(f"[AVISO] Sin match para ingrediente '{texto_completo}' tras 10s de intentos.")
     page.keyboard.press("Escape")
     return False
 
