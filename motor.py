@@ -33,7 +33,7 @@ en el equipo de ningun cliente ni recompilar nada.
 # Se sube a mano con cada cambio de logica. El lanzador lo reporta junto con
 # su propia version en el panel de administracion (ej. "2.0.0+motor1.0.0"),
 # para poder saber con que motor corrio cada trabajo.
-VERSION_MOTOR = "1.7.0"
+VERSION_MOTOR = "1.8.0"
 
 
 # Ritmo "visual" del diligenciamiento. Antes cada campo usaba un delay de
@@ -391,6 +391,9 @@ def ajustar_nanomaterial(page, es_nano: bool):
 NOMBRES_BOTON_GUARDAR = ("Guardar", "Aceptar", "Agregar", "Añadir", "Confirmar")
 
 
+_modal_reportado = False  # para informar una sola vez por corrida
+
+
 def modal_del_campo(page, input_id: str):
     """
     Encuentra el contenedor del modal que tiene DENTRO el campo indicado.
@@ -440,10 +443,18 @@ def boton_guardar_del_modal(page):
     es preferible fallar y detenerse que hacer clic en un boton que no
     estamos seguros de haber identificado.
     """
+    global _modal_reportado
     modal, como = modal_del_campo(page, CAMPOS["ingrediente"])
     if modal is None:
         log(f"[AVISO] No se pudo identificar el modal del ingrediente: {como}.")
         return None
+    if not _modal_reportado:
+        # Una sola vez por corrida, no una por fila. Sirve sobre todo al
+        # estrenar una pantalla nueva de INVIMA: dice si acertamos con la
+        # primera estrategia o si estamos dependiendo de una de las ultimas,
+        # que seria una situacion fragil aunque funcione hoy.
+        log(f"Modal localizado por: {como}")
+        _modal_reportado = True
     for nombre in NOMBRES_BOTON_GUARDAR:
         try:
             boton = modal.get_by_role("button", name=nombre)
@@ -471,15 +482,28 @@ def click_anadir_ingrediente(page):
     primero que este realmente VISIBLE, en vez del primero del DOM, que puede
     estar oculto en una seccion colapsada.
     """
-    loc = page.locator(CAMPOS["boton_anadir"])
-    try:
-        for i in range(loc.count()):
-            if loc.nth(i).is_visible():
-                loc.nth(i).click()
-                return
-    except Exception:
-        pass
-    page.click(CAMPOS["boton_anadir"])
+    # Primero el texto de la receta; si esa pantalla lo rotula distinto, se
+    # prueban variantes. get_by_role ignora mayusculas y hace coincidencia
+    # parcial, asi que "Agregar ingrediente" tambien cae en "Agregar".
+    intentos = [("receta", page.locator(CAMPOS["boton_anadir"]))]
+    for texto in ("Añadir Ingrediente", "Agregar Ingrediente", "Nuevo Ingrediente"):
+        intentos.append((texto, page.get_by_role("button", name=texto)))
+
+    for etiqueta, loc in intentos:
+        try:
+            for i in range(loc.count()):
+                if loc.nth(i).is_visible():
+                    loc.nth(i).click()
+                    if etiqueta != "receta":
+                        log(f"[AVISO] El boton de la receta no estaba; se abrio el modal con '{etiqueta}'.")
+                    return
+        except Exception:
+            continue
+
+    raise RuntimeError(
+        "No se encontro ningun boton visible para abrir el modal de ingrediente. "
+        "Verifica que estes en la pantalla correcta de InvimAgil."
+    )
 
 
 def modal_sigue_abierto(page) -> bool:
@@ -740,6 +764,8 @@ def leer_filas_excel(excel_path: str):
 
 
 def run_batch(excel_path: str):
+    global _modal_reportado
+    _modal_reportado = False
     registros = leer_filas_excel(excel_path)
     resultados = []
     omitidas = []  # filas que INVIMA rechazo por un motivo conocido del dato
