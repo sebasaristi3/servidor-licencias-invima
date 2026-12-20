@@ -33,7 +33,7 @@ en el equipo de ningun cliente ni recompilar nada.
 # Se sube a mano con cada cambio de logica. El lanzador lo reporta junto con
 # su propia version en el panel de administracion (ej. "2.0.0+motor1.0.0"),
 # para poder saber con que motor corrio cada trabajo.
-VERSION_MOTOR = "1.2.0"
+VERSION_MOTOR = "1.3.0"
 
 
 # Ritmo "visual" del diligenciamiento. Antes cada campo usaba un delay de
@@ -385,6 +385,40 @@ def ajustar_nanomaterial(page, es_nano: bool):
         switch.click()
 
 
+def boton_guardar_del_modal(page):
+    """
+    El "Guardar" del modal "Agregar Ingrediente", y no el otro.
+
+    Por que (2026-12-19): la pantalla tiene DOS botones "Guardar" -- el del
+    modal y el del formulario que queda detras. El selector generico
+    button:has-text('Guardar') resolvia a 2 elementos y Playwright tomaba el
+    primero, que es el de atras; como el modal esta encima, interceptaba el
+    clic y la llamada se colgaba hasta el timeout de 30s con el mensaje
+    "subtree intercepts pointer events".
+
+    Se identifica el modal correcto por su contenido: es el unico que tiene
+    dentro el campo Ingrediente. Si por alguna razon no se puede acotar asi,
+    se usa el ULTIMO boton Guardar de la pagina (el modal de encima suele ir
+    de ultimo en el DOM), que es mejor apuesta que el primero.
+    """
+    try:
+        modal = page.locator(".ant-modal").filter(has=page.locator(f"#{CAMPOS['ingrediente']}"))
+        boton = modal.get_by_role("button", name="Guardar")
+        if boton.count() == 1:
+            return boton
+    except Exception:
+        pass
+    return page.locator(CAMPOS["boton_guardar"]).last
+
+
+def modal_sigue_abierto(page) -> bool:
+    """El modal esta abierto mientras su campo Ingrediente siga visible."""
+    try:
+        return page.locator(f"#{CAMPOS['ingrediente']}").is_visible()
+    except Exception:
+        return False
+
+
 def agregar_ingrediente(page, fila: dict) -> bool:
     page.click(CAMPOS["boton_anadir"])
     page.wait_for_selector(f"#{CAMPOS['tipo']}", state="visible", timeout=5000)
@@ -435,7 +469,7 @@ def agregar_ingrediente(page, fila: dict) -> bool:
             f"(tipo={ok_tipo}, funcion={ok_funcion}, listado={ok_listado}, unidad={ok_unidad})")
         return False
 
-    page.click(CAMPOS["boton_guardar"])
+    boton_guardar_del_modal(page).click(timeout=10000)
 
     # Verificacion real de exito: el modal SOLO se cierra si INVIMA acepto el
     # formulario. Antes se verificaba si el texto del ingrediente aparecia en
@@ -443,8 +477,12 @@ def agregar_ingrediente(page, fila: dict) -> bool:
     # campo que acabamos de escribir, aunque el modal nunca se haya cerrado
     # por un error de validacion ("Campo requerido"). Por eso el script se
     # "autoenganaba" y reportaba exito con el modal todavia abierto.
+    # Se espera a que desaparezca el CAMPO Ingrediente, no el boton "Guardar":
+    # hay dos botones con ese nombre y el de atras nunca se oculta, asi que
+    # esperarlo daba un falso fallo incluso cuando el guardado habia salido
+    # bien. El campo Ingrediente, en cambio, solo existe dentro del modal.
     try:
-        page.wait_for_selector(CAMPOS["boton_guardar"], state="hidden", timeout=5000)
+        page.wait_for_selector(f"#{CAMPOS['ingrediente']}", state="hidden", timeout=8000)
         return True
     except Exception:
         try:
