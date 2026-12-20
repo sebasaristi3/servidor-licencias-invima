@@ -33,7 +33,7 @@ en el equipo de ningun cliente ni recompilar nada.
 # Se sube a mano con cada cambio de logica. El lanzador lo reporta junto con
 # su propia version en el panel de administracion (ej. "2.0.0+motor1.0.0"),
 # para poder saber con que motor corrio cada trabajo.
-VERSION_MOTOR = "1.3.0"
+VERSION_MOTOR = "1.4.0"
 
 
 # Ritmo "visual" del diligenciamiento. Antes cada campo usaba un delay de
@@ -385,30 +385,89 @@ def ajustar_nanomaterial(page, es_nano: bool):
         switch.click()
 
 
+# Nombres que puede llevar el boton que confirma el modal, en orden de
+# preferencia. INVIMA abre modales de "agregar ingrediente" muy parecidos
+# desde varias pantallas y no siempre rotulan igual el boton.
+NOMBRES_BOTON_GUARDAR = ("Guardar", "Aceptar", "Agregar", "Añadir", "Confirmar")
+
+
+def modal_del_campo(page, input_id: str):
+    """
+    El modal MAS INTERNO que contiene un campo dado.
+
+    Se ancla en el campo y sube por el DOM hasta el primer contenedor que sea
+    un modal. El [1] de XPath en un eje 'ancestor' devuelve el ancestro mas
+    cercano, no el mas lejano: por eso funciona aunque haya modales anidados
+    (un "Agregar Ingrediente" abierto encima de un "Editar formula marco").
+
+    No se usa .filter(has=...) a proposito: con modales anidados ESE enfoque
+    encuentra los dos (ambos "contienen" el campo) y queda ambiguo.
+    """
+    return page.locator(f"#{input_id}").locator(
+        "xpath=ancestor::*[contains(@class,'ant-modal')"
+        " or contains(@class,'cdk-dialog')"
+        " or contains(@class,'ant-drawer')"
+        " or @role='dialog'][1]"
+    )
+
+
 def boton_guardar_del_modal(page):
     """
-    El "Guardar" del modal "Agregar Ingrediente", y no el otro.
+    El boton que confirma el modal "Agregar Ingrediente", sea cual sea la
+    pantalla de INVIMA desde la que se abrio.
 
-    Por que (2026-12-19): la pantalla tiene DOS botones "Guardar" -- el del
-    modal y el del formulario que queda detras. El selector generico
-    button:has-text('Guardar') resolvia a 2 elementos y Playwright tomaba el
-    primero, que es el de atras; como el modal esta encima, interceptaba el
-    clic y la llamada se colgaba hasta el timeout de 30s con el mensaje
-    "subtree intercepts pointer events".
+    Por que existe (2026-12-19): la pantalla puede tener VARIOS botones
+    "Guardar" -- el del modal y el del formulario de atras. El selector
+    generico button:has-text('Guardar') resolvia a 2 elementos y Playwright
+    tomaba el primero, que es el de atras; como el modal esta encima,
+    interceptaba el clic y la llamada moria a los 30s con "subtree intercepts
+    pointer events".
 
-    Se identifica el modal correcto por su contenido: es el unico que tiene
-    dentro el campo Ingrediente. Si por alguna razon no se puede acotar asi,
-    se usa el ULTIMO boton Guardar de la pagina (el modal de encima suele ir
-    de ultimo en el DOM), que es mejor apuesta que el primero.
+    La estrategia no depende de la posicion ni del texto de la pantalla, sino
+    del contenido: se busca el modal que tiene DENTRO el campo Ingrediente, y
+    dentro de ese modal se busca el boton. Asi sirve igual en cualquier
+    pantalla de INVIMA que abra este mismo modal.
     """
+    modal = modal_del_campo(page, CAMPOS["ingrediente"])
     try:
-        modal = page.locator(".ant-modal").filter(has=page.locator(f"#{CAMPOS['ingrediente']}"))
-        boton = modal.get_by_role("button", name="Guardar")
-        if boton.count() == 1:
-            return boton
+        if modal.count() > 0:
+            caja = modal.first
+            for nombre in NOMBRES_BOTON_GUARDAR:
+                boton = caja.get_by_role("button", name=nombre)
+                if boton.count() == 1:
+                    return boton
+                if boton.count() > 1:
+                    # Varios con el mismo nombre dentro del modal: el de
+                    # accion suele ser el ultimo de la botonera.
+                    return boton.last
+            primario = caja.locator("button.ant-btn-primary")
+            if primario.count() > 0:
+                log("[AVISO] El modal no tiene un boton con nombre conocido; "
+                    "se usa su boton primario. Revisar si INVIMA cambio el rotulo.")
+                return primario.last
+    except Exception as e:
+        log(f"[AVISO] No se pudo acotar el modal del ingrediente ({e}).")
+
+    log("[AVISO] Usando el ultimo boton 'Guardar' de la pagina como respaldo.")
+    return page.locator(CAMPOS["boton_guardar"]).last
+
+
+def click_anadir_ingrediente(page):
+    """
+    Abre el modal. Igual que con Guardar, el boton para anadir puede aparecer
+    mas de una vez en la pagina (por ejemplo uno por cada tabla); se usa el
+    primero que este realmente VISIBLE, en vez del primero del DOM, que puede
+    estar oculto en una seccion colapsada.
+    """
+    loc = page.locator(CAMPOS["boton_anadir"])
+    try:
+        for i in range(loc.count()):
+            if loc.nth(i).is_visible():
+                loc.nth(i).click()
+                return
     except Exception:
         pass
-    return page.locator(CAMPOS["boton_guardar"]).last
+    page.click(CAMPOS["boton_anadir"])
 
 
 def modal_sigue_abierto(page) -> bool:
@@ -420,7 +479,7 @@ def modal_sigue_abierto(page) -> bool:
 
 
 def agregar_ingrediente(page, fila: dict) -> bool:
-    page.click(CAMPOS["boton_anadir"])
+    click_anadir_ingrediente(page)
     page.wait_for_selector(f"#{CAMPOS['tipo']}", state="visible", timeout=5000)
 
     ok_tipo = seleccionar_simple(page, CAMPOS["tipo"], str(fila["tipo"]), pausa_final_ms=PAUSA_VISUAL_MS)
