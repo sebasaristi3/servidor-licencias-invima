@@ -33,7 +33,7 @@ en el equipo de ningun cliente ni recompilar nada.
 # Se sube a mano con cada cambio de logica. El lanzador lo reporta junto con
 # su propia version en el panel de administracion (ej. "2.0.0+motor1.0.0"),
 # para poder saber con que motor corrio cada trabajo.
-VERSION_MOTOR = "1.5.0"
+VERSION_MOTOR = "1.6.0"
 
 
 # Ritmo "visual" del diligenciamiento. Antes cada campo usaba un delay de
@@ -478,11 +478,15 @@ def modal_sigue_abierto(page) -> bool:
         return False
 
 
-# Textos de INVIMA que significan "este dato no se puede agregar, pero el
-# problema es del DATO, no de la automatizacion". Solo con estos se omite la
-# fila y se sigue con la siguiente; con cualquier otro mensaje el proceso se
-# detiene, como siempre. Se comparan sin tildes ni mayusculas (normalizar).
+# Textos con los que INVIMA rechaza un ingrediente por el DATO y no por un
+# fallo de la automatizacion. Se comparan sin tildes ni mayusculas.
+# El primero es el mensaje real, visto el 2026-12-19:
+#   "No se permite agregar el mismo ingrediente dos veces en la misma composicion."
+# Ojo: no dice "repetido" ni "duplicado" ni "ya existe" -- por eso la primera
+# version de esta lista, escrita a partir de suposiciones, no lo reconocia.
 MOTIVOS_PARA_OMITIR = (
+    "dos veces",
+    "mismo ingrediente",
     "repetid",
     "duplicad",
     "ya existe",
@@ -493,54 +497,66 @@ MOTIVOS_PARA_OMITIR = (
 )
 
 
-def mensajes_de_error(page) -> list:
+def errores_de_campo(page) -> list:
     """
-    Todo lo que INVIMA este mostrando como error en este momento.
+    Errores de validacion pegados a un campo del formulario ("Campo
+    requerido" y similares). Son BLOQUEANTES: si hay alguno, el formulario
+    quedo mal diligenciado, o sea que fallo la automatizacion, y hay que
+    detenerse para revisar.
+    """
+    salida = []
+    try:
+        loc = page.locator(".ant-form-item-explain-error, .ant-form-item-explain")
+        for i in range(loc.count()):
+            txt = loc.nth(i).inner_text().strip()
+            if txt and txt not in salida:
+                salida.append(txt)
+    except Exception:
+        pass
+    return salida
 
-    Se miran varios sitios porque la plataforma no siempre usa el mismo:
-    errores debajo de un campo, "toast" flotante, notificacion de esquina y
-    alertas dentro del modal.
+
+def avisos_de_plataforma(page) -> list:
+    """
+    Mensajes que INVIMA muestra como notificacion flotante, "toast" o alerta
+    -- no pegados a un campo. Aqui es donde aparece el rechazo por regla de
+    negocio, como el de ingrediente repetido.
     """
     selectores = (
-        ".ant-form-item-explain-error, .ant-form-item-explain",
-        ".ant-message-notice-content",
         ".ant-notification-notice-message, .ant-notification-notice-description",
+        ".ant-message-notice-content",
         ".ant-alert-message, .ant-alert-description",
+        "[role='alert']",
     )
-    vistos = []
+    salida = []
     for sel in selectores:
         try:
             loc = page.locator(sel)
             for i in range(loc.count()):
                 txt = loc.nth(i).inner_text().strip()
-                if txt and txt not in vistos:
-                    vistos.append(txt)
+                if txt and txt not in salida:
+                    salida.append(txt)
         except Exception:
             pass
-    return vistos
+    return salida
 
 
-def motivo_para_omitir(mensajes: list):
+def motivo_para_omitir(avisos: list):
     """
-    Devuelve el motivo si la fila se puede omitir con seguridad; si no, None
-    (y entonces el proceso se detiene).
+    Devuelve el motivo si alguno de los avisos de plataforma es un rechazo
+    conocido del dato; si no, None.
 
-    Se exige que TODOS los mensajes visibles sean rechazos conocidos del dato.
-    Basta con que aparezca uno que no reconocemos para detener el proceso:
-    tratandose de un tramite ante un ente regulador, es preferible parar de
-    mas que dejar pasar en silencio un error real que venia acompanado de un
-    "ingrediente repetido".
+    El criterio de seguridad NO esta aqui sino en quien llama: se exige
+    ademas que no haya ningun error pegado a un campo. Esa separacion es
+    mejor que la de la version 1.5.0, que exigia reconocer TODOS los
+    mensajes: un "toast" viejo que siguiera en pantalla bastaba para
+    detener el lote sin razon.
     """
-    if not mensajes:
-        return None
-    reconocidos = []
-    for m in mensajes:
+    for m in avisos:
         plano = normalizar(m)
         if any(patron in plano for patron in MOTIVOS_PARA_OMITIR):
-            reconocidos.append(m)
-        else:
-            return None  # algo que no entendemos: mejor detenerse
-    return "; ".join(reconocidos)
+            return m
+    return None
 
 
 def cerrar_modal(page) -> bool:
@@ -649,13 +665,16 @@ def agregar_ingrediente(page, fila: dict):
 
     # El modal sigue abierto: INVIMA rechazo el formulario. Que tan grave es
     # depende de lo que diga.
-    mensajes = mensajes_de_error(page)
+    errores_campo = errores_de_campo(page)
+    avisos = avisos_de_plataforma(page)
     try:
         page.screenshot(path=ruta_captura(f"error_ingrediente_{int(time.time())}.png"))
     except Exception:
         pass
 
-    motivo = motivo_para_omitir(mensajes)
+    # Un error pegado a un campo significa que el formulario quedo mal
+    # diligenciado: eso es un fallo de la automatizacion y nunca se omite.
+    motivo = None if errores_campo else motivo_para_omitir(avisos)
     if motivo:
         # Rechazo conocido del dato (ej. ingrediente repetido): no es un fallo
         # de la automatizacion y no tiene sentido detener todo el lote por el.
@@ -667,9 +686,13 @@ def agregar_ingrediente(page, fila: dict):
             return "error", f"rechazado ({motivo}) y el modal no se pudo cerrar"
         return "omitida", motivo
 
-    log(f"[AVISO] El modal no se cerro despues de 'Guardar' -- INVIMA rechazo el formulario. "
-        f"Mensajes visibles: {mensajes}")
-    return "error", "; ".join(mensajes) if mensajes else "el modal no se cerro y no hubo mensaje visible"
+    todos = errores_campo + avisos
+    log(f"[AVISO] El modal no se cerro despues de 'Guardar' -- INVIMA rechazo el formulario.")
+    if errores_campo:
+        log(f"        Errores en campos (no se omite, se detiene): {errores_campo}")
+    if avisos:
+        log(f"        Avisos de la plataforma: {avisos}")
+    return "error", "; ".join(todos) if todos else "el modal no se cerro y no hubo mensaje visible"
 
 
 def leer_filas_excel(excel_path: str):
